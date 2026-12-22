@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>تسجيل الحضور - كلية الطب</title>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <style>
+    body { font-family: Tahoma, Arial, sans-serif; background:#f4f6f9; display:flex;
+           justify-content:center; align-items:center; min-height:100vh; margin:0; padding:20px; box-sizing:border-box; text-align:center; }
+    .box { background:#fff; padding:28px; border-radius:12px; box-shadow:0 4px 12px rgba(0,0,0,.1); max-width:400px; width:100%; }
+    h2 { color:#333; margin:0 0 10px; }
+    p { color:#666; line-height:1.7; }
+    .small { font-size:13px; color:#888; }
+    .error { color:#d93025; font-weight:bold; }
+    .ok { color:#188038; font-weight:bold; }
+    input { width:100%; box-sizing:border-box; padding:12px; margin:8px 0; border:1px solid #ccc; border-radius:8px; font-size:16px; font-family:inherit; }
+    button { width:100%; padding:12px; margin-top:10px; border:0; border-radius:8px; background:#1a73e8; color:#fff; font-size:16px; font-family:inherit; cursor:pointer; }
+    button:disabled { background:#9bb8e8; }
+    #gbtn { display:flex; justify-content:center; margin:16px 0 8px; min-height:44px; }
+    .hidden { display:none; }
+  </style>
+</head>
+<body>
+<div class="box">
+
+  <!-- 1: تسجيل الدخول -->
+  <div id="stepSignin">
+    <h2>تسجيل الحضور</h2>
+    <p>سجّل الدخول بحساب Google الخاص بك لتسجيل حضورك.</p>
+    <div id="gbtn"></div>
+    <p class="small">إذا لم يظهر الزر أو لم يعمل، افتح الرابط في متصفح Chrome أو Safari مباشرة وليس من داخل تطبيق (واتساب/تلغرام).</p>
+  </div>
+
+  <!-- 2: الموقع -->
+  <div id="stepLoc" class="hidden">
+    <h2>جاري تحديد موقعك...</h2>
+    <p>اضغط <b>"سماح" (Allow)</b> عند طلب الوصول إلى الموقع.</p>
+  </div>
+
+  <!-- 3: النموذج -->
+  <div id="stepForm" class="hidden">
+    <h2 class="ok">تم تحديد موقعك ✓</h2>
+    <p id="who"></p>
+    <input id="name" placeholder="الاسم الثلاثي" autocomplete="off">
+    <button id="btn">تسجيل الحضور</button>
+    <p id="formMsg" class="error"></p>
+  </div>
+
+  <!-- رسائل الخطأ والنجاح -->
+  <div id="stepMsg" class="hidden">
+    <h2 id="mTitle"></h2>
+    <p id="mText"></p>
+    <button id="retry" class="hidden">إعادة المحاولة</button>
+  </div>
+</div>
+
+<script>
+  // ====== عدّل هاتين القيمتين فقط ======
+  const CLIENT_ID = 'PUT_YOUR_CLIENT_ID.apps.googleusercontent.com';
+  const API_URL   = 'PUT_YOUR_APPS_SCRIPT_EXEC_URL';
+  // =====================================
+
+  let ID_TOKEN = null, POS = null;
+  const $ = id => document.getElementById(id);
+
+  function show(step) {
+    ['stepSignin', 'stepLoc', 'stepForm', 'stepMsg'].forEach(s => $(s).classList.add('hidden'));
+    $(step).classList.remove('hidden');
+  }
+  function showMsg(title, text, isError, canRetry) {
+    $('mTitle').textContent = title;
+    $('mTitle').className = isError ? 'error' : 'ok';
+    $('mText').textContent = text;
+    $('retry').classList.toggle('hidden', !canRetry);
+    show('stepMsg');
+  }
+  $('retry').addEventListener('click', () => location.reload());
+
+  function deviceId() {
+    try {
+      let id = localStorage.getItem('device_id');
+      if (!id) {
+        id = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
+        localStorage.setItem('device_id', id);
+      }
+      return id;
+    } catch (e) { return ''; }
+  }
+
+  // هاتف فقط: الأساس حجم الشاشة الفعلي، مع تأكيد من نص المتصفح للحالات الواضحة
+  function deviceType() {
+    const ua = navigator.userAgent || '';
+    const plat = navigator.platform || '';
+    const shortSide = Math.min(screen.width, screen.height); // بكسل CSS لشاشة الجهاز
+    const PHONE_MAX = 540; // أقصر ضلع للهاتف أقل من هذا، والتابلت والحاسوب أكبر
+
+    if (shortSide > PHONE_MAX) return 'other';                       // شاشة كبيرة: تابلت/حاسوب
+    if (/iPad/.test(ua) || /iPad/.test(plat)) return 'tablet';        // آيباد صريح
+    if (/Android/i.test(ua) && !/Mobile/i.test(ua)) return 'tablet';  // تابلت أندرويد صريح
+    return 'phone';
+  }
+  const DT = deviceType();
+
+  function fingerprint() {
+    const s = [navigator.userAgent, screen.width + 'x' + screen.height, screen.colorDepth,
+               navigator.language, Intl.DateTimeFormat().resolvedOptions().timeZone,
+               navigator.hardwareConcurrency].join('|');
+    let h = 0;
+    for (const c of s) h = (h * 31 + c.charCodeAt(0)) | 0;
+    return (h >>> 0).toString(16);
+  }
+
+  // قراءة بيانات الرمز للعرض فقط (التحقق الفعلي يتم في الخادم)
+  function jwtPayload(t) {
+    try {
+      const b = t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+      const bin = atob(b + '='.repeat((4 - b.length % 4) % 4));
+      const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
+      return JSON.parse(new TextDecoder().decode(bytes));
+    } catch (e) { return {}; }
+  }
+
+  function startLocation(payload) {
+    show('stepLoc');
+    if (!('geolocation' in navigator)) {
+      return showMsg('المتصفح غير مدعوم', 'متصفحك لا يدعم تحديد الموقع الجغرافي.', true, false);
+    }
+    navigator.geolocation.getCurrentPosition(
+      pos => {
+        POS = pos.coords;
+        $('who').textContent = payload.email ? 'الحساب: ' + payload.email : '';
+        show('stepForm');
+      },
+      () => showMsg('تعذر تحديد موقعك',
+        'فعّل خدمة الموقع (GPS) واسمح للمتصفح بالوصول إليه ثم أعد المحاولة.', true, true),
+      { enableHighAccuracy: true, timeout: 20000 }
+    );
+  }
+
+  function onCredential(resp) {
+    ID_TOKEN = resp.credential;
+    if (!deviceId()) {
+      return showMsg('تعذر التحقق من الجهاز',
+        'عطّل وضع التصفح الخفي واسمح بالتخزين ثم أعد المحاولة.', true, true);
+    }
+    startLocation(jwtPayload(ID_TOKEN));
+  }
+
+  window.addEventListener('load', () => {
+    if (DT !== 'phone') {
+      return showMsg('هذه الصفحة للهاتف فقط',
+        'افتح الرابط من هاتفك المحمول. لا يمكن التسجيل من الآيباد أو التابلت أو الحاسوب.',
+        true, false);
+    }
+    const wait = setInterval(() => {
+      if (window.google && google.accounts && google.accounts.id) {
+        clearInterval(wait);
+        google.accounts.id.initialize({ client_id: CLIENT_ID, callback: onCredential });
+        google.accounts.id.renderButton($('gbtn'),
+          { theme: 'outline', size: 'large', type: 'standard', text: 'signin_with', locale: 'ar' });
+      }
+    }, 200);
+  });
+
+  $('btn').addEventListener('click', async () => {
+    const name = $('name').value.trim();
+    const fm = $('formMsg');
+    if (!name) { fm.textContent = 'يرجى كتابة اسمك.'; return; }
+    const btn = $('btn');
+    btn.disabled = true; fm.textContent = '';
+    try {
+      const res = await fetch(API_URL, {
+        method: 'POST',
+        body: JSON.stringify({
+          idToken: ID_TOKEN, name: name,
+          lat: POS.latitude, lon: POS.longitude, accuracy: POS.accuracy,
+          deviceId: deviceId(), fp: fingerprint(), dt: DT
+        })
+      });
+      const r = await res.json();
+      if (r && r.ok) {
+        showMsg('تم تسجيل حضورك بنجاح ✓', 'يمكنك إغلاق الصفحة.', false, false);
+      } else {
+        const m = (r && r.msg) || 'فشل التسجيل.';
+        if (/سجّل الدخول من جديد/.test(m)) return showMsg('انتهت الجلسة', m, true, true);
+        fm.textContent = m;
+        btn.disabled = false;
+      }
+    } catch (e) {
+      fm.textContent = 'تعذر الاتصال بالخادم، أعد المحاولة.';
+      btn.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>
